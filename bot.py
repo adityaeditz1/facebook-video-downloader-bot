@@ -5,6 +5,9 @@ import yt_dlp
 import subprocess
 import asyncio
 
+from dotenv import load_dotenv
+load_dotenv()
+
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -22,7 +25,7 @@ from telegram.error import BadRequest, Forbidden
 
 # ================= CONFIG =================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN") 
+BOT_TOKEN = os.getenv("FB_BOT_TOKEN")
 
 ADMIN_ID = 1721427995
 FORCE_CHANNEL = "@aditya_labs"
@@ -35,7 +38,8 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 # =========================================
 
-broadcast_cache = {}  # admin_id -> message text
+broadcast_cache = {}
+pending_action = {}
 
 # ================= UTILS =================
 
@@ -43,6 +47,12 @@ def extract_facebook_url(update: Update) -> str | None:
     text = update.message.text or update.message.caption or ""
     match = re.search(r"(https?://(?:www\.)?(facebook\.com|fb\.watch)[^\s]+)", text)
     return match.group(1) if match else None
+
+def is_story_url(url: str) -> bool:
+    return "/stories/" in url
+
+def is_photo_post(url: str) -> bool:
+    return any(x in url for x in ["/photo", "/photos", "/share/p", "pfbid"])
 
 def save_user(user_id: int):
     if not os.path.exists(USERS_FILE):
@@ -80,24 +90,51 @@ async def send_join_message(update, context):
         reply_markup=join_keyboard()
     )
 
+# ================= WELCOME =================
+
+async def send_welcome(user, context):
+    name = user.first_name or "there"
+
+    text = (
+        f"<b>Hello {name} 👋🏻</b>\n\n"
+        "<b>Welcome to Facebook Video Downloader Bot ⚡</b>\n\n"
+        "<b>You can download high-quality Facebook videos & reels "
+        "and extract MP3 audio — fast, clean, and reliable ✅</b>\n\n"
+        "<b>How it works:</b>\n"
+        "• Send any Facebook video or reel link\n"
+        "• Get the video instantly\n"
+        "• Optionally download MP3 audio 🎵\n\n"
+        "<b>❤️ Glad to help you anytime!</b>\n\n"
+        "<b>🔥 For more updates, tools & features — join our official channel:</b>\n"
+        "<b>@aditya_labs</b>"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Add to Group", url=f"https://t.me/{CREDIT_USERNAME[1:]}?startgroup=true")],
+        [InlineKeyboardButton("🔥 Official Channel", url="https://t.me/aditya_labs")]
+    ])
+
+    await context.bot.send_message(
+        chat_id=user.id,
+        text=text,
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+
 # ================= START =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    user = update.effective_user
+    user_id = user.id
     save_user(user_id)
 
-    if not await is_joined(user_id, context):
-        await send_join_message(update, context)
-        return
+    if update.message.chat.type == "private":
+        if not await is_joined(user_id, context):
+            pending_action[user_id] = {"type": "start"}
+            await send_join_message(update, context)
+            return
 
-    await update.message.reply_text(
-        "Facebook Video Downloader Bot\n\n"
-        "Download high-quality Facebook videos and extract MP3 audio.\n\n"
-        "How it works:\n"
-        "• Send a Facebook video or reel link\n"
-        "• Get the video + optional MP3\n\n"
-        "Fast • Reliable • Simple"
-    )
+    await send_welcome(user, context)
 
 # ================= VERIFY =================
 
@@ -117,17 +154,12 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text="✅ Verified!\nNow you can use the bot."
         )
 
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                "Facebook Video Downloader Bot\n\n"
-                "Download high-quality Facebook videos and extract MP3 audio.\n\n"
-                "How it works:\n"
-                "• Send a Facebook video or reel link\n"
-                "• Get the video + optional MP3\n\n"
-                "Fast • Reliable • Simple"
-            )
-        )
+        action = pending_action.pop(user_id, None)
+        if action and action["type"] == "start":
+            await send_welcome(query.from_user, context)
+        elif action and action["type"] == "link":
+            await handle_link(action["update"], context)
+
     else:
         try:
             await query.message.edit_text(
@@ -145,39 +177,62 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     save_user(user_id)
 
-    if not await is_joined(user_id, context):
-        await send_join_message(update, context)
-        return
+    # >>> ADDED (remember link before verify)
+    if update.message.chat.type == "private":
+        pending_action[user_id] = {"type": "link", "update": update}
+
+    # verification sirf private chat mein
+    if update.message.chat.type == "private":
+        if not await is_joined(user_id, context):
+            await send_join_message(update, context)
+            return
 
     url = extract_facebook_url(update)
     if not url:
-        return 
+        return
+
+    if is_story_url(url):
+        await update.message.reply_text(
+            "❌ Facebook Stories are not supported due to privacy restrictions."
+        )
+        return
+
+    if is_photo_post(url):
+        await update.message.reply_text(
+            "❌ Some Facebook photo posts require login and cannot be downloaded."
+        )
+        return
 
     status = await update.message.reply_text("⏳ Downloading video...")
 
     uid = str(uuid.uuid4())
     video_path = f"{DOWNLOAD_DIR}/{uid}.mp4"
 
-    # FIX: Is setting se video gallery aur telegram dono mein play hoga
     ydl_opts = {
-        "format": "b[ext=mp4]", 
+        "format": "b[ext=mp4]",
         "outtmpl": video_path,
         "quiet": True,
         "geo_bypass": True,
     }
 
     try:
-        # Separate thread takki bot lag na kare
         await asyncio.to_thread(download_video, ydl_opts, url)
 
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🎵 Download Song", callback_data=f"audio|{uid}")]
         ])
 
+        caption = (
+            "<b>Glad to help! ❤️</b>\n"
+            f"<b>{CREDIT_USERNAME}</b>\n\n"
+            "<b>For more tools & updates - @aditya_labs 🔥</b>"
+        )
+
         await update.message.reply_document(
             document=open(video_path, "rb"),
-            caption=f"Saved by {CREDIT_USERNAME}",
-            reply_markup=keyboard
+            caption=caption,
+            reply_markup=keyboard,
+            parse_mode="HTML"
         )
 
         await status.delete()
@@ -204,11 +259,9 @@ async def audio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("❌ Video file not found.")
         return
 
-    # Extracting audio status
     ext_status = await query.message.reply_text("🎧 Extracting audio...")
 
     try:
-        # FFmpeg extraction fix
         process = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", video, "-vn", "-ab", "192k", "-ar", "44100", audio,
             stdout=subprocess.DEVNULL,
@@ -260,7 +313,6 @@ async def admin_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("✍️ Send the broadcast message.")
 
 async def broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Sirf tabhi chale jab admin ne broadcast manga ho
     if update.effective_user.id != ADMIN_ID:
         return
 
@@ -283,10 +335,13 @@ async def broadcast_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_id = query.from_user.id
     message = broadcast_cache.pop(admin_id, None)
 
-    try: await query.message.delete()
-    except: pass
+    try:
+        await query.message.delete()
+    except:
+        pass
 
-    if not message: return
+    if not message:
+        return
 
     users = get_all_users()
     sent = failed = 0
@@ -298,15 +353,23 @@ async def broadcast_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             failed += 1
 
-    await context.bot.send_message(admin_id, f"✅ Broadcast Sent\nDelivered: {sent}\nFailed: {failed}")
+    await context.bot.send_message(
+        admin_id,
+        f"✅ Broadcast Sent\nDelivered: {sent}\nFailed: {failed}"
+    )
 
 async def broadcast_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    try: await query.message.delete()
-    except: pass
+    try:
+        await query.message.delete()
+    except:
+        pass
     broadcast_cache.pop(query.from_user.id, None)
-    await context.bot.send_message(query.from_user.id, "❌ Broadcast cancelled.")
+    await context.bot.send_message(
+        query.from_user.id,
+        "❌ Broadcast cancelled."
+    )
 
 # ================= MAIN =================
 
@@ -322,7 +385,6 @@ def main():
     app.add_handler(CallbackQueryHandler(broadcast_confirm, pattern="^confirm_broadcast$"))
     app.add_handler(CallbackQueryHandler(broadcast_cancel, pattern="^cancel_broadcast$"))
 
-    # FIX: Handlers order. Pehle link detect karega, fir admin text.
     app.add_handler(MessageHandler(filters.Regex(r"(?i)(facebook\.com|fb\.watch)"), handle_link))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_message))
 
@@ -331,4 +393,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
